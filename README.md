@@ -7,7 +7,8 @@
 - 覆盖 Payload 常见能力：Collection CRUD、批量 upsert、Auth、Access、Preferences、Globals、Raw API。
 - 所有读工具统一支持 `locale` 与 `fallbackLocale`。
 - GET 查询过长时自动降级为 `POST + X-Payload-HTTP-Method-Override: GET`。
-- 工具返回统一结构：`structuredContent.result` 为 Payload 原始响应。
+- 高频读写工具提供稳定结构化输出，便于 agent 直接消费。
+- 按查询批量更新/删除内置安全护栏（`dryRun` / `maxAffected` / `requireConfirm`）。
 - 纯 `stdio` 运行模式，适配主流 MCP 客户端配置。
 
 ## 快速开始
@@ -59,9 +60,9 @@ PAYLOAD_GET_METHOD_OVERRIDE_THRESHOLD=1800
 - `payload_get_document`：读取单条文档（`GET /api/{collection}/{id}`）
 - `payload_create_document`：创建文档（`POST /api/{collection}`）
 - `payload_update_document`：更新文档（`PATCH /api/{collection}/{id}`）
-- `payload_update_documents_by_query`：按查询条件批量更新（`PATCH /api/{collection}`）
+- `payload_update_documents_by_query`：按查询条件批量更新（`PATCH /api/{collection}`，支持安全护栏）
 - `payload_delete_document`：删除文档（`DELETE /api/{collection}/{id}`）
-- `payload_delete_documents_by_query`：按查询条件批量删除（`DELETE /api/{collection}`）
+- `payload_delete_documents_by_query`：按查询条件批量删除（`DELETE /api/{collection}`，支持安全护栏）
 - `payload_batch_upsert_documents`：批量 upsert（按 `matchField` 查找后自动更新或创建）
 
 ### 2) Access / Preference 工具
@@ -86,7 +87,9 @@ PAYLOAD_GET_METHOD_OVERRIDE_THRESHOLD=1800
 
 - `payload_get_global`：读取 Global（`GET /api/globals/{slug}`）
 - `payload_update_global`：更新 Global（`POST /api/globals/{slug}`）
-- `payload_raw_request`：调用任意 Payload API 路径（相对 `/api`）
+- `payload_raw_get`：GET 调用任意 Payload API 路径（相对 `/api`）
+- `payload_raw_write`：POST/PATCH/PUT 调用任意 Payload API 路径（相对 `/api`）
+- `payload_raw_delete`：DELETE 调用任意 Payload API 路径（相对 `/api`）
 
 ## 在 MCP 客户端接入（stdio）
 
@@ -116,9 +119,10 @@ PAYLOAD_GET_METHOD_OVERRIDE_THRESHOLD=1800
 - 读操作工具都支持 `locale` 与 `fallbackLocale`（转为 `locale` / `fallback-locale` 查询参数）。
 - `payload_find_documents_auto_paginate` 返回聚合后的 `docs`、`pagesFetched`、`stopReason`，并带上限（`maxPages` / `maxDocs`）。
 - `payload_batch_upsert_documents` 默认 `matchField=id`，`concurrency` 默认 5（最大 20）；若 `continueOnError=false` 会自动串行。
+- `payload_update_documents_by_query` 与 `payload_delete_documents_by_query` 默认仅返回预检结果；设置 `requireConfirm=true` 才会执行。可先用 `dryRun=true` 预览影响范围，并用 `maxAffected` 做硬限制。
 - `payload_auth_login` / `payload_auth_verify_email` / `payload_auth_unlock` / `payload_auth_forgot_password` / `payload_auth_reset_password` 默认不携带 `PAYLOAD_API_TOKEN`，更适合公开认证流程。
 - `payload_auth_me` / `payload_auth_refresh_token` / `payload_auth_logout` 可通过 `token` 参数覆盖认证头。
-- `payload_raw_request.path` 必须是相对 `/api` 的路径（如 `/posts`、`/users/me`），不要带 `?query`。
+- `payload_raw_get` / `payload_raw_write` / `payload_raw_delete` 的 `path` 都必须是相对 `/api` 的路径（如 `/posts`、`/users/me`），不要带 `?query`。
 
 ## 常见问题
 

@@ -12,6 +12,7 @@ export function registerGlobalAndUtilityTools(server: McpServer, client: Payload
     toolOutputSchema,
     READ_TOOL_ANNOTATIONS,
     WRITE_TOOL_ANNOTATIONS,
+    DELETE_TOOL_ANNOTATIONS,
     encodePathSegment,
     mergeLocaleQuery,
     toToolResult,
@@ -59,15 +60,37 @@ export function registerGlobalAndUtilityTools(server: McpServer, client: Payload
   );
 
   server.registerTool(
-    "payload_raw_request",
+    "payload_raw_get",
     {
       description:
-        "Call any Payload REST endpoint relative to API root. Example path: /users/me or /posts. Do not include query string in path; pass query as key/value map.",
+        "Call any read-only Payload REST endpoint via GET. Path is relative to API root, e.g. /users/me or /posts.",
       inputSchema: z.object({
-        method: z.enum(["GET", "POST", "PATCH", "PUT", "DELETE"]),
-        path: z.string().min(1).describe("Path relative to API root, e.g. /posts"),
+        path: z.string().min(1).describe("GET path relative to API root, for example /posts"),
         query: queryFieldSchema,
-        body: z.unknown().optional().describe("Optional JSON body for write methods."),
+        locale: localeFieldSchema,
+        fallbackLocale: fallbackLocaleFieldSchema,
+      }),
+      outputSchema: toolOutputSchema,
+      annotations: READ_TOOL_ANNOTATIONS,
+    },
+    async ({ path, query, locale, fallbackLocale }) => {
+      const result = await client.request("GET", path, {
+        query: mergeLocaleQuery(query, locale, fallbackLocale),
+      });
+      return toToolResult(result);
+    },
+  );
+
+  server.registerTool(
+    "payload_raw_write",
+    {
+      description:
+        "Call any write Payload REST endpoint with POST/PATCH/PUT. Path is relative to API root and should not include query string.",
+      inputSchema: z.object({
+        method: z.enum(["POST", "PATCH", "PUT"]),
+        path: z.string().min(1).describe("Write path relative to API root, for example /posts"),
+        query: queryFieldSchema,
+        body: z.unknown().optional().describe("Optional JSON body."),
       }),
       outputSchema: toolOutputSchema,
       annotations: WRITE_TOOL_ANNOTATIONS,
@@ -76,6 +99,26 @@ export function registerGlobalAndUtilityTools(server: McpServer, client: Payload
       const result = await client.request(method, path, {
         query,
         body,
+      });
+      return toToolResult(result);
+    },
+  );
+
+  server.registerTool(
+    "payload_raw_delete",
+    {
+      description:
+        "Call any delete Payload REST endpoint via DELETE. Path is relative to API root and should not include query string.",
+      inputSchema: z.object({
+        path: z.string().min(1).describe("DELETE path relative to API root, for example /posts/123"),
+        query: queryFieldSchema,
+      }),
+      outputSchema: toolOutputSchema,
+      annotations: DELETE_TOOL_ANNOTATIONS,
+    },
+    async ({ path, query }) => {
+      const result = await client.request("DELETE", path, {
+        query,
       });
       return toToolResult(result);
     },

@@ -2,6 +2,99 @@ import { z } from "zod/v4";
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import type { PayloadRequestClient, ToolRegistrarDeps } from "./types.js";
 
+const queryPrimitiveSchema = z.union([z.string(), z.number(), z.boolean(), z.null()]);
+
+const findDocumentsOutputSchema = z.object({
+  result: z
+    .object({
+      docs: z.array(z.unknown()),
+      totalDocs: z.number().int().nonnegative().optional(),
+      limit: z.number().int().positive().optional(),
+      totalPages: z.number().int().nonnegative().optional(),
+      page: z.number().int().positive().optional(),
+      pagingCounter: z.number().int().positive().optional(),
+      hasPrevPage: z.boolean().optional(),
+      hasNextPage: z.boolean().optional(),
+      prevPage: z.number().int().positive().nullable().optional(),
+      nextPage: z.number().int().positive().nullable().optional(),
+    })
+    .passthrough(),
+});
+
+const countDocumentsOutputSchema = z.object({
+  result: z
+    .object({
+      totalDocs: z.number().int().nonnegative(),
+    })
+    .passthrough(),
+});
+
+const autoPaginateOutputSchema = z.object({
+  result: z
+    .object({
+      docs: z.array(z.unknown()),
+      aggregatedCount: z.number().int().nonnegative(),
+      pagesFetched: z.number().int().nonnegative(),
+      startPage: z.number().int().positive(),
+      lastFetchedPage: z.number().int().nonnegative(),
+      limitPerPage: z.number().int().positive().optional(),
+      totalDocsFromApi: z.number().int().nonnegative().optional(),
+      totalPagesFromApi: z.number().int().positive().optional(),
+      truncated: z.boolean(),
+      stopReason: z.string().min(1),
+      firstPageResult: z.unknown().optional(),
+    })
+    .passthrough(),
+});
+
+const upsertEntryOutputSchema = z
+  .object({
+    index: z.number().int().nonnegative(),
+    action: z.enum(["created", "updated", "failed"]),
+    matchField: z.string().min(1),
+    matchValue: queryPrimitiveSchema.optional(),
+    id: z.string().optional(),
+    error: z.string().optional(),
+    status: z.number().int().optional(),
+    details: z.unknown().optional(),
+    result: z.unknown().optional(),
+  })
+  .passthrough();
+
+const batchUpsertOutputSchema = z.object({
+  result: z
+    .object({
+      collection: z.string().min(1),
+      matchField: z.string().min(1),
+      total: z.number().int().nonnegative(),
+      processed: z.number().int().nonnegative(),
+      created: z.number().int().nonnegative(),
+      updated: z.number().int().nonnegative(),
+      failed: z.number().int().nonnegative(),
+      concurrency: z.number().int().positive(),
+      effectiveConcurrency: z.number().int().positive(),
+      halted: z.boolean(),
+      results: z.array(upsertEntryOutputSchema),
+    })
+    .passthrough(),
+});
+
+const bulkMutationResultSchema = z.object({
+  result: z.object({
+    collection: z.string().min(1),
+    operation: z.enum(["update_by_query", "delete_by_query"]),
+    affected: z.number().int().nonnegative(),
+    executed: z.boolean(),
+    dryRun: z.boolean(),
+    requireConfirm: z.boolean(),
+    maxAffected: z.number().int().positive().optional(),
+    reason: z.string().optional(),
+    result: z.unknown().optional(),
+  }),
+});
+
+type BulkMutationResult = z.infer<typeof bulkMutationResultSchema>["result"];
+
 export function registerDocumentCrudTools(server: McpServer, client: PayloadRequestClient, deps: ToolRegistrarDeps): void {
   const {
     collectionFieldSchema,
@@ -29,7 +122,7 @@ export function registerDocumentCrudTools(server: McpServer, client: PayloadRequ
         locale: localeFieldSchema,
         fallbackLocale: fallbackLocaleFieldSchema,
       }),
-      outputSchema: toolOutputSchema,
+      outputSchema: findDocumentsOutputSchema,
       annotations: READ_TOOL_ANNOTATIONS,
     },
     async ({ collection, query, locale, fallbackLocale }) => {
@@ -133,7 +226,7 @@ export function registerDocumentCrudTools(server: McpServer, client: PayloadRequ
         locale: localeFieldSchema,
         fallbackLocale: fallbackLocaleFieldSchema,
       }),
-      outputSchema: toolOutputSchema,
+      outputSchema: countDocumentsOutputSchema,
       annotations: READ_TOOL_ANNOTATIONS,
     },
     async ({ collection, query, locale, fallbackLocale }) => {
@@ -153,16 +246,45 @@ export function registerDocumentCrudTools(server: McpServer, client: PayloadRequ
         collection: collectionFieldSchema,
         data: dataSchema.describe("Partial document payload as JSON object."),
         query: queryFieldSchema,
+        dryRun: z.boolean().optional().describe("If true, return affected-doc estimate without executing mutation."),
+        maxAffected: z
+          .number()
+          .int()
+          .positive()
+          .optional()
+          .describe("Abort execution when affected docs exceed this value."),
+        requireConfirm: z
+          .boolean()
+          .optional()
+          .describe("Set true to execute non-dry-run mutation. If false, this tool returns preview only."),
       }),
-      outputSchema: toolOutputSchema,
+      outputSchema: bulkMutationResultSchema,
       annotations: WRITE_TOOL_ANNOTATIONS,
     },
-    async ({ collection, data, query }) => {
-      const result = await client.request("PATCH", `/${encodePathSegment(collection)}`, {
+    async ({ collection, data, query, dryRun, maxAffected, requireConfirm }) => {
+      const collectionPath = `/${encodePathSegment(collection)}`;
+      const guardResult = await guardBulkMutation(client, collectionPath, {
+        collection,
+        operation: "update_by_query",
+        query,
+        dryRun: dryRun ?? false,
+        maxAffected,
+        requireConfirm: requireConfirm ?? false,
+      });
+
+      if (!guardResult.executed) {
+        return toToolResult(guardResult);
+      }
+
+      const mutationResult = await client.request("PATCH", collectionPath, {
         body: data,
         query,
       });
-      return toToolResult(result);
+      return toToolResult({
+        ...guardResult,
+        executed: true,
+        result: mutationResult,
+      });
     },
   );
 
@@ -174,13 +296,42 @@ export function registerDocumentCrudTools(server: McpServer, client: PayloadRequ
       inputSchema: z.object({
         collection: collectionFieldSchema,
         query: queryFieldSchema,
+        dryRun: z.boolean().optional().describe("If true, return affected-doc estimate without executing deletion."),
+        maxAffected: z
+          .number()
+          .int()
+          .positive()
+          .optional()
+          .describe("Abort execution when affected docs exceed this value."),
+        requireConfirm: z
+          .boolean()
+          .optional()
+          .describe("Set true to execute non-dry-run deletion. If false, this tool returns preview only."),
       }),
-      outputSchema: toolOutputSchema,
+      outputSchema: bulkMutationResultSchema,
       annotations: DELETE_TOOL_ANNOTATIONS,
     },
-    async ({ collection, query }) => {
-      const result = await client.request("DELETE", `/${encodePathSegment(collection)}`, { query });
-      return toToolResult(result);
+    async ({ collection, query, dryRun, maxAffected, requireConfirm }) => {
+      const collectionPath = `/${encodePathSegment(collection)}`;
+      const guardResult = await guardBulkMutation(client, collectionPath, {
+        collection,
+        operation: "delete_by_query",
+        query,
+        dryRun: dryRun ?? false,
+        maxAffected,
+        requireConfirm: requireConfirm ?? false,
+      });
+
+      if (!guardResult.executed) {
+        return toToolResult(guardResult);
+      }
+
+      const mutationResult = await client.request("DELETE", collectionPath, { query });
+      return toToolResult({
+        ...guardResult,
+        executed: true,
+        result: mutationResult,
+      });
     },
   );
 
@@ -193,7 +344,6 @@ export function registerDocumentWorkflowTools(server: McpServer, client: Payload
     fallbackLocaleFieldSchema,
     dataSchema,
     querySchema,
-    toolOutputSchema,
     upsertMatchFieldSchema,
     READ_TOOL_ANNOTATIONS,
     WRITE_TOOL_ANNOTATIONS,
@@ -228,7 +378,7 @@ export function registerDocumentWorkflowTools(server: McpServer, client: Payload
           .optional()
           .describe("Optional cap for total docs to aggregate."),
       }),
-      outputSchema: toolOutputSchema,
+      outputSchema: autoPaginateOutputSchema,
       annotations: READ_TOOL_ANNOTATIONS,
     },
     async ({ collection, query, locale, fallbackLocale, maxPages, maxDocs }) => {
@@ -260,7 +410,7 @@ export function registerDocumentWorkflowTools(server: McpServer, client: Payload
           .optional()
           .describe("Parallel upsert workers (1-20). Default: 5."),
       }),
-      outputSchema: toolOutputSchema,
+      outputSchema: batchUpsertOutputSchema,
       annotations: WRITE_TOOL_ANNOTATIONS,
     },
     async ({ collection, matchField, items, query, lookupQuery, continueOnError, concurrency }) => {
@@ -277,4 +427,93 @@ export function registerDocumentWorkflowTools(server: McpServer, client: Payload
     },
   );
 
+}
+
+interface GuardBulkMutationInput {
+  collection: string;
+  operation: BulkMutationResult["operation"];
+  query: unknown;
+  dryRun: boolean;
+  maxAffected?: number;
+  requireConfirm: boolean;
+}
+
+async function guardBulkMutation(
+  client: PayloadRequestClient,
+  collectionPath: string,
+  input: GuardBulkMutationInput,
+): Promise<BulkMutationResult> {
+  const countResponse = await client.request("GET", `${collectionPath}/count`, { query: input.query });
+  const affected = extractTotalDocs(countResponse);
+
+  if (input.maxAffected !== undefined && affected > input.maxAffected) {
+    throw new Error(
+      `Safety limit exceeded: ${input.operation} would affect ${affected} docs, above maxAffected=${input.maxAffected}.`,
+    );
+  }
+
+  if (input.dryRun) {
+    return {
+      collection: input.collection,
+      operation: input.operation,
+      affected,
+      executed: false,
+      dryRun: true,
+      requireConfirm: input.requireConfirm,
+      maxAffected: input.maxAffected,
+      reason: "dry_run",
+    };
+  }
+
+  if (!input.requireConfirm) {
+    return {
+      collection: input.collection,
+      operation: input.operation,
+      affected,
+      executed: false,
+      dryRun: false,
+      requireConfirm: false,
+      maxAffected: input.maxAffected,
+      reason: "confirmation_required",
+    };
+  }
+
+  if (affected === 0) {
+    return {
+      collection: input.collection,
+      operation: input.operation,
+      affected,
+      executed: false,
+      dryRun: false,
+      requireConfirm: true,
+      maxAffected: input.maxAffected,
+      reason: "no_matching_docs",
+    };
+  }
+
+  return {
+    collection: input.collection,
+    operation: input.operation,
+    affected,
+    executed: true,
+    dryRun: false,
+    requireConfirm: true,
+    maxAffected: input.maxAffected,
+  };
+}
+
+function extractTotalDocs(response: unknown): number {
+  if (typeof response !== "object" || response === null) {
+    throw new Error("Unexpected count response format: expected object with totalDocs.");
+  }
+
+  const totalDocs = (response as Record<string, unknown>).totalDocs;
+  if (typeof totalDocs === "number" && Number.isInteger(totalDocs) && totalDocs >= 0) {
+    return totalDocs;
+  }
+  if (typeof totalDocs === "string" && /^\d+$/.test(totalDocs)) {
+    return Number(totalDocs);
+  }
+
+  throw new Error("Unexpected count response format: totalDocs must be a non-negative integer.");
 }
